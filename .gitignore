@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Environments / tooling
+.pixi/
+
+# Logs & experiment scratch
+*.log
+wandb/
+
+# Spectator-mode reconstruction outputs (regenerable; large PLYs)
+out/

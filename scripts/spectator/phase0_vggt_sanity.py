@@ -65,8 +65,15 @@ def load_clip_views(
 
     match_id = ds.match_ids()[match_index]
     # clip_len only needs to cover the requested timestep; 20 fps matches the model / dataset native rate.
+    # max_clips caps the decode at just the clip we need — load_match(decode=True) otherwise decodes
+    # EVERY clip of the match (hundreds of frames of CPU video decode), which is the gate's bottleneck.
     clips = ds.load_match(
-        match_id, clip_len=max(timestep + 1, 8), target_fps=20, frame_size=frame_size, decode=True
+        match_id,
+        clip_len=max(timestep + 1, 8),
+        target_fps=20,
+        frame_size=frame_size,
+        decode=True,
+        max_clips=clip_index + 1,
     )
     clip = clips[clip_index]
     assert clip.frames is not None, "decode=True should populate clip.frames"
@@ -140,6 +147,93 @@ def run_vggt(image_paths: list[Path], device: torch.device) -> dict[str, np.ndar
     }
 
 
+def _unproject_depth(
+    depth: torch.Tensor, intrinsics: torch.Tensor, extrinsics: torch.Tensor
+) -> torch.Tensor:
+    """Back-project per-view depth maps to world points using the recovered cameras.
+
+    Args:
+        depth: (N, H, W) metric depth in each camera.
+        intrinsics: (N, 3, 3) pinhole K (pixel units of the model's working resolution).
+        extrinsics: (N, 3, 4) camera-from-world [R|t]  (X_cam = R X_world + t).
+
+    Returns:
+        (N, H, W, 3) world points.
+    """
+    n, h, w = depth.shape
+    dev = depth.device
+    vv, uu = torch.meshgrid(
+        torch.arange(h, device=dev, dtype=torch.float32),
+        torch.arange(w, device=dev, dtype=torch.float32),
+        indexing="ij",
+    )
+    pix = torch.stack([uu, vv, torch.ones_like(uu)], dim=-1)  # (H, W, 3)
+    k_inv = torch.linalg.inv(intrinsics.float())  # (N, 3, 3)
+    # ray directions per view: (N, H, W, 3) = pix @ K^-T
+    dirs = torch.einsum("nij,hwj->nhwi", k_inv, pix)
+    cam = dirs * depth.unsqueeze(-1)  # (N, H, W, 3) camera-space points
+    r = extrinsics[:, :, :3].float()  # (N, 3, 3)
+    t = extrinsics[:, :, 3].float()  # (N, 3)
+    # X_world = R^T (X_cam - t)
+    world = torch.einsum("nji,nhwj->nhwi", r, cam - t[:, None, None, :])
+    return world
+
+
+def run_vggt_omega(
+    image_paths: list[Path], device: torch.device, checkpoint: str | None = None
+) -> dict[str, np.ndarray]:
+    """Run VGGT-Omega (facebook/VGGT-Omega). Same return contract as :func:`run_vggt`.
+
+    Omega's output has no ``world_points`` head, so we unproject its predicted depth with the
+    recovered camera parameters. ``checkpoint`` defaults to the cached ``vggt_omega_1b_512.pt``
+    (pulled from the gated HF repo, which requires access).
+    """
+    try:
+        from vggt_omega.models import VGGTOmega  # noqa: PLC0415
+        from vggt_omega.utils.load_fn import load_and_preprocess_images  # noqa: PLC0415
+        from vggt_omega.utils.pose_enc import encoding_to_camera  # noqa: PLC0415
+    except ImportError as e:  # pragma: no cover - environment guard
+        raise SystemExit(
+            "vggt_omega is not installed. Install it into the pixi env:\n"
+            "  pixi run uv pip install --no-deps git+https://github.com/facebookresearch/vggt-omega\n"
+            f"(import error: {e})"
+        ) from e
+
+    if checkpoint is None:
+        from huggingface_hub import hf_hub_download  # noqa: PLC0415
+
+        checkpoint = hf_hub_download("facebook/VGGT-Omega", "vggt_omega_1b_512.pt")
+
+    model = VGGTOmega().to(device).eval()
+    model.load_state_dict(torch.load(checkpoint, map_location="cpu"))
+    images = load_and_preprocess_images([str(p) for p in image_paths], image_resolution=512).to(device)
+
+    with torch.inference_mode():
+        preds = model(images)
+
+    extrinsic, intrinsic = encoding_to_camera(preds["pose_enc"], preds["images"].shape[-2:])
+
+    def _sq(x: torch.Tensor) -> torch.Tensor:
+        # drop a leading batch dim of 1 if present
+        return x[0] if x.dim() >= 1 and x.shape[0] == 1 and x.dim() > 3 else x
+
+    depth = _sq(preds["depth"]).float()
+    depth = depth[..., 0] if depth.dim() == 4 else depth  # (N, H, W)
+    conf = _sq(preds["depth_conf"]).float()
+    conf = conf[..., 0] if conf.dim() == 4 else conf  # (N, H, W)
+    ext = _sq(extrinsic).float()  # (N, 3, 4)
+    intr = _sq(intrinsic).float()  # (N, 3, 3)
+
+    world = _unproject_depth(depth, intr, ext)  # (N, H, W, 3)
+
+    return {
+        "world_points": world.cpu().numpy(),
+        "conf": conf.cpu().numpy(),
+        "extrinsics": ext.cpu().numpy(),
+        "intrinsics": intr.cpu().numpy(),
+    }
+
+
 def _nullctx():
     from contextlib import nullcontext  # noqa: PLC0415
 
@@ -175,7 +269,9 @@ def _fit_plane_ransac(
     # Refit plane on inliers (least squares via SVD) for a clean residual.
     inlier_pts = pts[best_inliers]
     centroid = inlier_pts.mean(0)
-    _, _, vh = np.linalg.svd(inlier_pts - centroid)
+    # full_matrices=False: we only need the 3x3 V^T (the normal is its last row). The default would
+    # form the full MxM U — 356k points -> a 949 GiB allocation.
+    _, _, vh = np.linalg.svd(inlier_pts - centroid, full_matrices=False)
     normal = vh[-1]
     resid = (pts[best_inliers] - centroid) @ normal
     rms = float(np.sqrt((resid**2).mean()))
@@ -255,6 +351,8 @@ def write_pointcloud(vggt_out: dict[str, np.ndarray], views: np.ndarray, out_pat
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--backend", choices=["vggt", "omega"], default="vggt", help="Reconstruction model.")
+    p.add_argument("--omega-ckpt", type=str, default=None, help="Path to vggt_omega_1b_512.pt (else HF cache).")
     p.add_argument("--data-dir", type=str, default=None, help="Local dataset dir (else pull 1 HF shard).")
     p.add_argument("--match-index", type=int, default=0, help="Which match in the shard.")
     p.add_argument("--clip-index", type=int, default=0, help="Which clip of that match.")
@@ -281,7 +379,11 @@ def main() -> None:
     logger.info("Loaded %d views @ %s from match %s t=%d", meta["n_players"], meta["frame_hw"], meta["match_id"], meta["timestep"])
 
     view_paths = save_views(views, out_dir)
-    vggt_out = run_vggt(view_paths, device)
+    if args.backend == "omega":
+        vggt_out = run_vggt_omega(view_paths, device, checkpoint=args.omega_ckpt)
+    else:
+        vggt_out = run_vggt(view_paths, device)
+    logger.info("Reconstruction backend: %s", args.backend)
 
     checks = sanity_checks(vggt_out)
     n_points = write_pointcloud(vggt_out, views, out_dir / "pointcloud.ply")

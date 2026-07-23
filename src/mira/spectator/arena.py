@@ -25,7 +25,7 @@ import numpy as np
 from mira.data.physics import _xyz, ball_track  # _xyz: (x, y, z) triple from a Vec3 dict
 
 if TYPE_CHECKING:
-    from mira.data.state import CarState, FrameState, Quat
+    from mira.data.state import FrameState, Quat
 
 # --- Canonical soccar arena, Unreal units ------------------------------------------------------
 #
