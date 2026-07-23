@@ -10,11 +10,13 @@ checked for internal cross-view / temporal consistency on dreamed clips.
 Submodules:
     arena  — canonical Rocket League arena constants + physics-log ground-truth extraction (the
              metric world frame and the calibration target for the whole instrument).
+    recon  — feed-forward multi-view reconstruction backends (VGGT / VGGT-Omega) returning a uniform
+             geometry bundle (world points, confidence, camera extrinsics/intrinsics).
 
 Nothing here imports VGGT at module load; the reconstruction entry points import it lazily so the
 package stays importable (for the physics-GT / calibration side) without the heavy dependency.
 """
 
-from . import arena
+from . import arena, recon
 
-__all__ = ["arena"]
+__all__ = ["arena", "recon"]
